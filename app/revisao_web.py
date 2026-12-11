@@ -9,6 +9,7 @@ import argparse
 import csv
 import hashlib
 import json
+import logging
 import math
 import os
 import subprocess
@@ -22,10 +23,12 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import urlopen
 
 import ensaio
+
+LOGGER = logging.getLogger(__name__)
 
 QUALIDADES = ["com muitos erros", "com erros", "regular", "boa", "ótima"]
 DEFAULT_SONGS = [
@@ -1054,6 +1057,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
+    def send_tab_presence(self, query: str) -> None:
+        try:
+            tab_id = UUID(parse_qs(query).get("id", [""])[0])
+        except ValueError:
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
+        stop = self.server.open_tab_presence(tab_id)
+        if stop is None:
+            self.send_error(HTTPStatus.GONE)
+            return
+        try:
+            self.connection.settimeout(5)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while not stop.is_set():
+                self.wfile.write(b": presenca\n\n")
+                if stop.wait(10):
+                    break
+        except OSError:
+            pass  # A aba saiu ou o navegador encerrou a conexão.
+        finally:
+            self.server.close_tab_presence(tab_id, stop)
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         route = parsed.path
@@ -1084,6 +1112,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(data)
             except Exception as exc:
                 self.send_json({"erro": str(exc)}, 500)
+            return
+        if route == "/api/aba/presenca":
+            self.send_tab_presence(parsed.query)
             return
         if route == "/api/status":
             self.send_json(self.state.status())
@@ -1160,7 +1191,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"erro": str(exc)}, 400)
         except ensaio.EnsaioError as exc:
             self.send_json({"erro": str(exc)}, 400)
+        except ConnectionError:
+            LOGGER.info("Conexão encerrada pelo navegador em %s", route)
         except Exception as exc:
+            LOGGER.exception("Falha na operação %s", route)
             self.send_json({"erro": f"Erro inesperado: {exc}"}, 500)
 
 
@@ -1177,6 +1211,7 @@ class Server(ThreadingHTTPServer):
         self.closing = False
         self.tabs_lock = threading.Lock()
         self.tabs: dict[UUID, float] = {}
+        self.tab_presence: dict[UUID, threading.Event] = {}
         self.closed_tabs: dict[UUID, float] = {}
         self.idle_deadline = time.monotonic() + self.tab_startup_grace
 
@@ -1199,8 +1234,29 @@ class Server(ThreadingHTTPServer):
                 # Ignora um sinal de presença enviado antes do fechamento e recebido depois.
                 self.closed_tabs[tab_id] = now + self.tab_heartbeat_timeout
                 self.tabs.pop(tab_id, None)
+                stream = self.tab_presence.pop(tab_id, None)
+                if stream is not None:
+                    stream.set()
                 if not self.tabs:
                     self.idle_deadline = now + self.tab_close_grace
+
+    def open_tab_presence(self, tab_id: UUID) -> threading.Event | None:
+        with self.tabs_lock:
+            if self.closing or tab_id not in self.tabs:
+                return None
+            previous = self.tab_presence.get(tab_id)
+            if previous is not None:
+                previous.set()
+            stop = threading.Event()
+            self.tab_presence[tab_id] = stop
+            return stop
+
+    def close_tab_presence(self, tab_id: UUID, stop: threading.Event) -> None:
+        with self.tabs_lock:
+            if self.tab_presence.get(tab_id) is stop:
+                del self.tab_presence[tab_id]
+                # Mantém a sessão durante a reconexão automática do navegador.
+                self.tabs[tab_id] = time.monotonic() + self.tab_heartbeat_timeout
 
     def prepare_shutdown(self, *, only_without_tabs: bool = False) -> bool:
         # As operações da revisão e a checagem do subprocesso usam a mesma trava.
@@ -1216,8 +1272,14 @@ class Server(ThreadingHTTPServer):
                 if only_without_tabs and (self.tabs or time.monotonic() < self.idle_deadline):
                     return False
                 self.closing = True
+                for stream in self.tab_presence.values():
+                    stream.set()
+            LOGGER.info("Encerrando o Editor (%s)", "sem abas conectadas" if only_without_tabs else "solicitação explícita")
             # Registra o resultado e o aprendizado mesmo se a última aba já fechou.
-            self.state.status()
+            try:
+                self.state.status()
+            except Exception:
+                LOGGER.exception("Falha ao registrar o resultado antes de encerrar")
             return True
         finally:
             self.state.lock.release()
@@ -1228,7 +1290,10 @@ class Server(ThreadingHTTPServer):
     def service_actions(self) -> None:
         with self.tabs_lock:
             now = time.monotonic()
-            self.tabs = {tab_id: expiry for tab_id, expiry in self.tabs.items() if expiry > now}
+            self.tabs = {
+                tab_id: expiry for tab_id, expiry in self.tabs.items()
+                if expiry > now or tab_id in self.tab_presence
+            }
             self.closed_tabs = {tab_id: expiry for tab_id, expiry in self.closed_tabs.items() if expiry > now}
             if self.closing or self.tabs or now < self.idle_deadline:
                 return
@@ -1259,6 +1324,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     script_dir = Path(__file__).resolve().parent
+    log_handler = None
     try:
         cfg = ensaio.load_config(args.config)
         ensaio.ensure_directories(cfg)
@@ -1269,6 +1335,14 @@ def main() -> int:
             if not args.nao_abrir:
                 webbrowser.open(existing)
             return 0
+        try:
+            log_handler = logging.FileHandler(cfg.pasta_revisao / "editor_web.log", encoding="utf-8")
+            log_handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+            LOGGER.addHandler(log_handler)
+            LOGGER.setLevel(logging.INFO)
+        except OSError:
+            pass
+        LOGGER.info("Iniciando o Editor %s", ensaio.APP_VERSION)
         state = AppState(script_dir, cfg, args.config)
         port = args.porta
         try:
@@ -1298,6 +1372,10 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\nInterface encerrada.")
         return 0
+    finally:
+        if log_handler is not None:
+            LOGGER.removeHandler(log_handler)
+            log_handler.close()
 
 
 if __name__ == "__main__":

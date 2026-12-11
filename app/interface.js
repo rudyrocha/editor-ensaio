@@ -680,8 +680,15 @@ function collectPayload(requireComplete = true) {
 }
 async function api(path, payload = null) {
   const options = payload ? {method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload)} : {};
-  const response = await fetch(path, options);
-  const data = await response.json().catch(() => ({}));
+  let response;
+  let data;
+  try {
+    response = await fetch(path, options);
+    data = await response.json();
+  } catch (error) {
+    if (error instanceof SyntaxError && response) throw new Error(`Resposta inválida do Editor (HTTP ${response.status}).`);
+    throw new Error("A conexão com o Editor local foi interrompida. Reabra o Editor pelo atalho e confira a revisão salva antes de tentar novamente.");
+  }
   if (!response.ok) throw new Error(data.erro || `Erro HTTP ${response.status}`);
   return data;
 }
@@ -854,8 +861,7 @@ async function closeInterface() {
   if (!window.confirm("Encerrar a interface local? Alterações não salvas serão perdidas.")) return;
   try {
     await api("/api/encerrar", {});
-    clearInterval(tabHeartbeat);
-    tabId = null;
+    stopTabHeartbeat();
     document.body.innerHTML = '<main style="max-width:720px;margin:80px auto;font-family:Segoe UI,Arial;padding:24px"><h1>Interface encerrada</h1><p>Você já pode fechar esta aba.</p></main>';
   } catch (error) { showError(error.message); }
 }
@@ -878,15 +884,27 @@ recoveryMarkEnd.addEventListener("click", () => {
 });
 let tabId;
 let tabHeartbeat;
-function registerTab() {
-  if (!tabId) return;
-  const payload = {id: tabId, aberta: true};
-  fetch("/api/aba", {
+let tabPresence;
+async function registerTab() {
+  const id = tabId;
+  if (!id) return;
+  const payload = {id, aberta: true};
+  const response = await fetch("/api/aba", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify(payload),
     keepalive: true,
-  }).catch(() => {});
+  }).catch(() => null);
+  if (response?.ok && tabId === id && typeof EventSource === "function" &&
+      (!tabPresence || tabPresence.readyState === EventSource.CLOSED)) {
+    tabPresence = new EventSource(`/api/aba/presenca?id=${id}`);
+  }
+}
+function stopTabHeartbeat() {
+  clearInterval(tabHeartbeat);
+  tabPresence?.close();
+  tabPresence = null;
+  tabId = null;
 }
 function startTabHeartbeat() {
   tabId = crypto.randomUUID();
@@ -898,10 +916,10 @@ window.addEventListener("pageshow", event => {
   if (event.persisted) startTabHeartbeat();
 });
 window.addEventListener("pagehide", () => {
-  clearInterval(tabHeartbeat);
-  if (!tabId) return;
-  const body = new Blob([JSON.stringify({id: tabId, aberta: false})], {type: "application/json"});
-  tabId = null;
+  const id = tabId;
+  stopTabHeartbeat();
+  if (!id) return;
+  const body = new Blob([JSON.stringify({id, aberta: false})], {type: "application/json"});
   if (!navigator.sendBeacon("/api/aba", body)) {
     fetch("/api/aba", {method: "POST", body, keepalive: true}).catch(() => {});
   }

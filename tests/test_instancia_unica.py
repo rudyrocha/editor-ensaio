@@ -2,6 +2,7 @@
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 APP = Path(__file__).resolve().parent.parent / "app"
@@ -11,7 +12,9 @@ import revisao_web
 
 class TestInstanciaUnica(unittest.TestCase):
     def run_main(self, existing, server_side_effect=None, no_open=False):
-        fake_cfg = Mock()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        fake_cfg = Mock(pasta_revisao=Path(directory.name))
         argv = ["revisao_web.py", "--nao-abrir"] if no_open else ["revisao_web.py"]
         with patch.object(revisao_web, "existing_editor_url", return_value=existing), \
              patch.object(revisao_web.ensaio, "load_config", return_value=fake_cfg), \

@@ -69,6 +69,34 @@ class EncerramentoPorAba(unittest.TestCase):
         self.tick(self.server.tab_heartbeat_timeout - 100)
         self.server.schedule_shutdown.assert_called_once()
 
+    def test_aba_com_conexao_aberta_sobrevive_a_exportacao_sem_temporizador(self):
+        tab_id = uuid4()
+        self.state.process = Mock()
+        self.state.process.poll.return_value = None
+        self.send_tab(tab_id, True)
+        stream = self.server.open_tab_presence(tab_id)
+        self.assertIsNotNone(stream)
+        self.tick(self.server.tab_heartbeat_timeout + 1)
+        self.state.process.poll.return_value = 0
+        self.tick(1)
+        self.server.schedule_shutdown.assert_not_called()
+        self.send_tab(tab_id, False)
+        self.assertTrue(stream.is_set())
+        self.server.close_tab_presence(tab_id, stream)
+        self.tick(self.server.tab_close_grace)
+        self.server.schedule_shutdown.assert_called_once()
+
+    def test_queda_da_conexao_tem_prazo_para_reconectar_e_depois_encerra(self):
+        tab_id = uuid4()
+        self.send_tab(tab_id, True)
+        stream = self.server.open_tab_presence(tab_id)
+        self.tick(self.server.tab_heartbeat_timeout + 1)
+        self.server.close_tab_presence(tab_id, stream)
+        self.tick(self.server.tab_heartbeat_timeout - 1)
+        self.server.schedule_shutdown.assert_not_called()
+        self.tick(1)
+        self.server.schedule_shutdown.assert_called_once()
+
     def test_processamento_em_andamento_termina_antes_de_encerrar(self):
         tab_id = uuid4()
         self.state.process = Mock()
