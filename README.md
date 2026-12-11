@@ -1,4 +1,4 @@
-# Editor de Ensaios — versão 3.3.1
+# Editor de Ensaios — versão 3.4.2
 
 Editor local de áudio de ensaios com reconhecimento de músicas, segmentação/revisão humana, referências e publicação manual no YouTube.
 
@@ -7,12 +7,22 @@ Editor local de áudio de ensaios com reconhecimento de músicas, segmentação/
 ## Atualização do aplicativo existente
 
 1. **Code → Download ZIP**; extraia em pasta temporária fora de `_sistema`.
-2. Clique no botão **Encerrar** dentro do Editor; fechar apenas a aba não encerra o servidor.
-3. Execute `atualizar_editor_v3_3_1.bat` a partir da raiz extraída. Ele verifica se ainda existe algum processo do Editor e bloqueia a atualização nesse caso.
-4. Abra o Editor pelo atalho e verifique a versão **3.3.1**.
+2. Salve seu progresso no Editor.
+3. Execute `atualizar_editor_v3_4_2.bat` a partir da raiz extraída. Após a confirmação, ele solicita o encerramento do Editor local, inclusive quando a aba de uma versão antiga já foi fechada. Se houver análise ou exportação em andamento, aguarde a conclusão e execute o atualizador novamente.
+4. Abra o Editor pelo atalho e verifique a versão **3.4.2**.
 5. Faça um ensaio de homologação antes de excluir os backups de código.
 
-O atualizador preserva o ambiente virtual, os WAV originais, banco de referências, revisões, dados e intermediários existentes. As melhorias não dependem de repetir análise ou reconhecimento já feitos.
+O atualizador preserva o ambiente virtual, os WAV originais, banco de referências, revisões, dados e intermediários existentes. Para voltar à versão anterior, encerre o Editor e restaure na pasta `_sistema/app` os cinco arquivos da pasta de backup indicada pelo atualizador.
+
+## Sessão do Editor
+
+Ao fechar a última aba, o servidor local encerra em alguns segundos. Se uma análise ou exportação estiver em execução, o Editor conclui a operação antes de encerrar. Recarregar a página ou manter outra aba aberta preserva a sessão. A conexão da aba mantém o Editor disponível durante a exportação, inclusive quando o navegador pausa os temporizadores em segundo plano. O log de conexão e encerramento fica em `editor_web.log`, na pasta de revisão.
+
+## Revisão na versão 3.4.0
+
+- **Salvar progresso** guarda os cortes, a seleção e os nomes já preenchidos. Para gerar o vídeo, preencha o título de cada faixa incluída.
+- **Recuperar trechos da gravação** lista os intervalos fora das faixas. Ouça o intervalo, marque ou digite o início e o fim desejados e clique em **Incluir na edição**. Funciona também em revisões existentes, se o áudio mestre ou os WAVs originais ainda estiverem disponíveis.
+- O log da interface é gravado em UTF-8 e exibe acentos e outros alfabetos.
 
 ## Estrutura
 

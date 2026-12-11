@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Editor de ensaios</title>
-  <link rel="stylesheet" href="/interface.css?v=3.0">
+  <link rel="stylesheet" href="/interface.css?v=3.4.2">
 </head>
 <body>
   <header class="topbar">
@@ -60,6 +60,36 @@
         </div>
       </section>
 
+      <details id="recoveryPanel" class="panel recovery-panel">
+        <summary>Recuperar trechos da gravação</summary>
+        <p id="recoveryEmpty" class="muted hidden">Não há intervalos de pelo menos 1 segundo fora das faixas.</p>
+        <div id="recoveryForm" class="recovery-form">
+          <label class="field">
+            <span>Intervalo fora das faixas</span>
+            <select id="recoveryGap"></select>
+          </label>
+          <button id="recoveryListen" class="secondary" type="button">Ouvir intervalo</button>
+          <div id="recoveryPlayer" class="recovery-player hidden">
+            <audio id="recoveryAudio" controls preload="metadata" aria-label="Prévia do intervalo"></audio>
+            <div class="audio-tools">
+              <output id="recoveryPosition" class="muted"></output>
+              <button id="recoveryMarkStart" class="mini" type="button">Marcar início aqui</button>
+              <button id="recoveryMarkEnd" class="mini" type="button">Marcar fim aqui</button>
+            </div>
+          </div>
+          <label class="field">
+            <span>Início na gravação</span>
+            <input id="recoveryStart" type="text" placeholder="mm:ss">
+          </label>
+          <label class="field">
+            <span>Fim na gravação</span>
+            <input id="recoveryEnd" type="text" placeholder="mm:ss">
+          </label>
+          <button id="recoveryInclude" class="primary" type="button">Incluir na edição</button>
+        </div>
+        <p id="recoveryStatus" class="muted" role="status"></p>
+      </details>
+
       <section id="tracks" class="tracks" aria-live="polite"></section>
 
       <section class="panel final-options">
@@ -76,11 +106,11 @@
     <div id="summary">Carregando…</div>
     <div class="buttons">
       <button id="closeButton" class="secondary" type="button">Encerrar interface</button>
-      <button id="saveButton" class="secondary" type="button">Salvar alterações</button>
+      <button id="saveButton" class="secondary" type="button">Salvar progresso</button>
       <button id="finalizeButton" class="primary" type="button">Salvar e gerar vídeo</button>
     </div>
   </footer>
 
-  <script src="/interface.js?v=3.0"></script>
+  <script src="/interface.js?v=3.4.2"></script>
 </body>
 </html>

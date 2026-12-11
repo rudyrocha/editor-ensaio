@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path, PureWindowsPath
 from typing import Iterable, Sequence
 
-APP_VERSION = "3.3.1"
+APP_VERSION = "3.4.2"
 DATE_RE = re.compile(r"^(?P<date>\d{6})")
 AUDIO_EXTENSIONS = {".wav", ".wave"}
 
@@ -189,6 +189,12 @@ def load_config(config_path: Path) -> Config:
         recognition_auto_score=float(raw.get("recognition_auto_score", 0.72)),
         recognition_auto_margin=float(raw.get("recognition_auto_margin", 0.06)),
     )
+
+
+def configure_console_encoding() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
 def setup_logging(log_path: Path, verbose: bool) -> None:
@@ -669,10 +675,7 @@ def analyze_loudness(
         frame_rows.append((label, start, start + duration, level))
 
     if not regions:
-        raise EnsaioError(
-            "Nenhuma região musical candidata foi encontrada. "
-            "Reduza onset_threshold_margin_db ou onset_required_ratio no config.json e tente novamente."
-        )
+        logging.info("Nenhuma região musical detectada. Revise a gravação em Recuperar trechos.")
     return frame_rows, regions
 
 def write_loudness_csv(path: Path, rows: Sequence[tuple[str, float, float, float]]) -> None:
@@ -1731,21 +1734,21 @@ def command_finalize(cfg: Config, *, verbose: bool, no_move: bool) -> None:
     manifest_path = cfg.pasta_revisao / "manifesto.json"
     manifest = repair_manifest_paths(cfg, manifest_path)
     date_code = str(manifest["data_codigo"])
+    raw_files = [Path(item) for item in manifest["arquivos_brutos"]]
     master = Path(manifest["master"])
     if not master.exists():
-        # Última tentativa de recuperação sem perder a revisão existente.
-        master = source_master_for_date(cfg, date_code)
+        # Recupera a mesma sequência de WAVs registrada na análise.
+        master = source_master_for_date(cfg, date_code, raw_files=raw_files or None)
         manifest["master"] = str(master.resolve())
         manifest["app_version"] = APP_VERSION
         manifest_path.write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-    raw_files = [Path(item) for item in manifest["arquivos_brutos"]]
     for path in raw_files:
-        if not path.exists():
+        if not path.is_file():
             raise EnsaioError(
-                f"Arquivo bruto esperado não está mais em brutas: {path}. "
+                f"Arquivo original esperado não foi encontrado: {path}. "
                 "A finalização foi interrompida."
             )
 
@@ -1773,9 +1776,12 @@ def command_finalize(cfg: Config, *, verbose: bool, no_move: bool) -> None:
     )
 
     should_move = cfg.move_raw_after_success and not no_move
+    archive_dir = cfg.pasta_processadas / datetime.strptime(date_code, "%y%m%d").strftime("%Y-%m-%d")
+    archived_folders = {archive_dir.resolve(), (archive_dir / "originais").resolve()}
+    pending_archive = [path for path in raw_files if path.resolve().parent not in archived_folders]
     archived_to: Path | None = None
-    if should_move:
-        archived_to = archive_raw_files(cfg, raw_files, date_code)
+    if should_move and pending_archive:
+        archived_to = archive_raw_files(cfg, pending_archive, date_code)
 
     # Somente após gerar e validar vídeo/áudio, incorporar referências e,
     # quando solicitado, arquivar os WAV originais.
@@ -1789,7 +1795,7 @@ def command_finalize(cfg: Config, *, verbose: bool, no_move: bool) -> None:
     if archived_to:
         print(f"Brutos movidos para: {archived_to}")
     else:
-        print("Arquivos brutos mantidos na pasta brutas.")
+        print("Arquivos originais mantidos nas pastas atuais.")
     if intermediates_removed:
         print("Arquivos intermediários descartados após validação.")
     else:
@@ -1860,7 +1866,9 @@ def find_output_report(cfg: Config, date_code: str | None) -> tuple[Path, str]:
     return reports[-1][1], reports[-1][0]
 
 
-def source_master_for_date(cfg: Config, date_code: str) -> Path:
+def source_master_for_date(
+    cfg: Config, date_code: str, *, raw_files: Sequence[Path] | None = None
+) -> Path:
     work_dir = work_dir_for_date(cfg, date_code)
     master = work_dir / "master.wav"
     if master.exists():
@@ -1868,11 +1876,12 @@ def source_master_for_date(cfg: Config, date_code: str) -> Path:
 
     date = datetime.strptime(date_code, "%y%m%d")
     processed_dir = cfg.pasta_processadas / date.strftime("%Y-%m-%d")
-    raw_files = sorted(
-        [p for folder in (processed_dir, processed_dir / "originais")
-         for p in folder.glob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS],
-        key=lambda p: p.name.lower(),
-    )
+    if raw_files is None:
+        raw_files = sorted(
+            [p for folder in (processed_dir, processed_dir / "originais")
+             for p in folder.glob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS],
+            key=lambda p: p.name.lower(),
+        )
     if not raw_files:
         # Compatibilidade com --nao-mover: os originais ainda estão em brutas.
         raw_files = sorted(
@@ -1887,6 +1896,9 @@ def source_master_for_date(cfg: Config, date_code: str) -> Path:
             f"do ensaio {date_code} em {processed_dir} ou {cfg.pasta_brutas}."
         )
 
+    for path in raw_files:
+        if not path.is_file():
+            raise EnsaioError(f"Não foi possível reconstruir o áudio mestre. Falta o WAV original: {path}.")
     logging.info("Reconstruindo o áudio mestre a partir dos WAVs originais de %s", date_code)
     work_dir.mkdir(parents=True, exist_ok=True)
     normalized = normalize_files(cfg, raw_files, work_dir)
@@ -2246,6 +2258,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    configure_console_encoding()
     args = build_parser().parse_args()
     try:
         cfg = load_config(args.config)
