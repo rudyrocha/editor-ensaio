@@ -41,6 +41,14 @@ main { width: min(1200px, calc(100% - 32px)); margin: 24px auto; }
 h2 { margin: 0 0 6px; font-size: 20px; }
 p { margin: 6px 0; }
 .legend { min-width: 300px; display: grid; gap: 6px; color: var(--muted); font-size: 14px; }
+.recovery-panel { margin-top: 18px; padding: 16px 22px; }
+.recovery-panel summary { cursor: pointer; font-weight: 750; }
+.recovery-form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-top: 14px; }
+.recovery-form .field span { color: var(--muted); font-size: 13px; font-weight: 700; }
+.recovery-player { flex: 1 0 100%; }
+.recovery-player audio { width: min(100%, 600px); display: block; }
+.recovery-player output { align-self: center; }
+#recoveryStatus:empty { display: none; }
 .tracks { display: grid; gap: 18px; margin: 22px 0; }
 .track-card { overflow: hidden; }
 .track-card.excluded { opacity: .68; }

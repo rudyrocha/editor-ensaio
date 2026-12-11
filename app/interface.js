@@ -22,6 +22,21 @@ const reviewWorkspace = document.getElementById("reviewWorkspace");
 const actionsFooter = document.getElementById("actionsFooter");
 const closeTopButton = document.getElementById("closeTopButton");
 
+const recoveryForm = document.getElementById("recoveryForm");
+const recoveryEmpty = document.getElementById("recoveryEmpty");
+const recoveryGap = document.getElementById("recoveryGap");
+const recoveryListen = document.getElementById("recoveryListen");
+const recoveryPlayer = document.getElementById("recoveryPlayer");
+const recoveryAudio = document.getElementById("recoveryAudio");
+const recoveryPosition = document.getElementById("recoveryPosition");
+const recoveryMarkStart = document.getElementById("recoveryMarkStart");
+const recoveryMarkEnd = document.getElementById("recoveryMarkEnd");
+const recoveryStart = document.getElementById("recoveryStart");
+const recoveryEnd = document.getElementById("recoveryEnd");
+const recoveryInclude = document.getElementById("recoveryInclude");
+const recoveryStatus = document.getElementById("recoveryStatus");
+let recoveryPreview = null;
+
 function showTrackError(order, message) {
   const card = document.querySelector(`.track-card[data-order="${Number(order)}"]`);
   if (!card) return false;
@@ -122,7 +137,20 @@ function setPhysicalPosition(audio, seconds) {
       resolve();
     };
     audio.addEventListener("loadedmetadata", onLoaded, { once: true });
-    audio.load();
+    audio.recoveryGap.addEventListener("change", selectRecoveryGap);
+recoveryListen.addEventListener("click", listenToRecoveryGap);
+recoveryInclude.addEventListener("click", includeRecoveryRange);
+recoveryAudio.addEventListener("play", () => pauseOtherAudios(recoveryAudio));
+recoveryAudio.addEventListener("timeupdate", () => {
+  if (recoveryPreview) recoveryPosition.textContent = `Na gravação ${formatRecoveryTime(recoveryTime())}`;
+});
+recoveryMarkStart.addEventListener("click", () => {
+  if (recoveryPreview) recoveryStart.value = formatRecoveryTime(recoveryTime());
+});
+recoveryMarkEnd.addEventListener("click", () => {
+  if (recoveryPreview) recoveryEnd.value = formatRecoveryTime(recoveryTime());
+});
+load();
   });
 }
 function playTimelineRange(audio, data, startSeconds, stopSeconds = null) {
@@ -293,7 +321,8 @@ function renderTrack(item) {
       <div class="track-number">${String(item.ordem).padStart(2, "0")}</div>
       <div class="track-title-summary">
         <strong class="summary-title">${escapeHtml(item.titulo || "Faixa sem identificação")}</strong>
-        <small>${escapeHtml(item.classificacao || "trecho")} · corte sugerido ${formatClock(item.inicio_corte_original)}–${formatClock(item.fim_corte_original)}</small>
+        <small>${escapeHtml(item.classificacao === "recuperado_manual"
+          ? "Trecho recuperado" : (item.classificacao || "trecho"))} · corte sugerido ${formatClock(item.inicio_corte_original)}–${formatClock(item.fim_corte_original)}</small>
       </div>
       <label class="check-label"><input class="include" type="checkbox" ${item.incluir ? "checked" : ""}> Incluir</label>
     </div>
@@ -405,6 +434,87 @@ function updateSummary() {
   summaryEl.textContent = `${included.length} faixas · ${formatDuration(total)} · ${references.length} referências`;
 }
 
+function formatRecoveryTime(seconds) {
+  const whole = Math.floor(Math.round(seconds * 1000) / 1000);
+  const milliseconds = Math.round(seconds * 1000) % 1000;
+  return formatClock(whole) + (milliseconds ? "," + String(milliseconds).padStart(3, "0") : "");
+}
+function parseRecoveryTime(input) {
+  const parts = input.trim().replace(",", ".").split(":");
+  if (parts.length > 3 || !parts.every((part, index) =>
+    (index === parts.length - 1 ? /^\d+(?:\.\d{1,3})?$/ : /^\d+$/).test(part)
+  ) || parts.slice(1).some(part => Number(part) >= 60)) {
+    throw new Error("Use minutos e segundos, como 02:30, ou informe o tempo em segundos.");
+  }
+  return parts.reduce((seconds, part) => seconds * 60 + Number(part), 0);
+}
+function currentGap() {
+  return state.data?.lacunas?.[Number(recoveryGap.value)];
+}
+function resetRecoveryPreview() {
+  recoveryPreview = null;
+  recoveryAudio.pause();
+  recoveryAudio.removeAttribute("src");
+  recoveryAudio.load();
+  recoveryPlayer.classList.add("hidden");
+  recoveryStatus.textContent = "";
+}
+function selectRecoveryGap() {
+  resetRecoveryPreview();
+  const gap = currentGap();
+  recoveryStart.value = gap ? formatRecoveryTime(gap.inicio) : "";
+  recoveryEnd.value = gap ? formatRecoveryTime(gap.fim) : "";
+}
+function renderRecoveryRanges() {
+  const gaps = state.data.lacunas || [];
+  recoveryForm.classList.toggle("hidden", !gaps.length);
+  recoveryEmpty.classList.toggle("hidden", Boolean(gaps.length));
+  recoveryGap.replaceChildren(...gaps.map(({inicio, fim}, index) =>
+    new Option(`${formatRecoveryTime(inicio)} – ${formatRecoveryTime(fim)}`, index)
+  ));
+  selectRecoveryGap();
+}
+function recoveryTime() {
+  return clamp(recoveryPreview.inicio + recoveryAudio.currentTime,
+    recoveryPreview.inicio, recoveryPreview.fim);
+}
+async function listenToRecoveryGap() {
+  const gap = currentGap();
+  if (!gap) return;
+  setInterfaceBusy(true);
+  resetRecoveryPreview();
+  recoveryStatus.textContent = "Preparando prévia do intervalo…";
+  try {
+    recoveryPreview = await api("/api/recuperar/previa", {...gap, revisao: state.data.revisao});
+    recoveryAudio.src = recoveryPreview.audio_url;
+    recoveryPlayer.classList.remove("hidden");
+    recoveryPosition.textContent = `Na gravação ${formatRecoveryTime(recoveryPreview.inicio)}`;
+    recoveryStatus.textContent = "";
+    pauseOtherAudios(recoveryAudio);
+    recoveryAudio.play().catch(() => {});
+  } catch (error) {
+    recoveryStatus.textContent = error.message;
+  } finally {
+    setInterfaceBusy(false);
+  }
+}
+async function includeRecoveryRange() {
+  recoveryStatus.textContent = "";
+  try {
+    const inicio = parseRecoveryTime(recoveryStart.value);
+    const fim = parseRecoveryTime(recoveryEnd.value);
+    const gap = currentGap();
+    if (!gap || !Number.isFinite(inicio) || inicio < gap.inicio || fim > gap.fim || fim < inicio + 1) {
+      throw new Error("Escolha pelo menos 1 segundo dentro do intervalo selecionado.");
+    }
+    const payload = {...collectPayload(false), inicio, fim};
+    recoveryAudio.pause();
+    await applyStructure("/api/recuperar", payload, "Trecho incluído na edição.");
+  } catch (error) {
+    if (error.faixa) displayError(error);
+    else recoveryStatus.textContent = error.message;
+  }
+}
 function setInterfaceBusy(busy) {
   saveButton.disabled = busy;
   finalizeButton.disabled = busy;
@@ -412,6 +522,9 @@ function setInterfaceBusy(busy) {
   closeTopButton.disabled = busy;
   startAnalysisButton.disabled = busy || Number(state.overview?.quantidade_brutos || 0) === 0;
   identifyButton.disabled = busy;
+  for (const control of recoveryForm.querySelectorAll("button, input, select")) {
+    control.disabled = busy;
+  }
   const cards = [...document.querySelectorAll(".track-card")];
   cards.forEach((card, index) => {
     const splitButton = card.querySelector(".split-track");
@@ -424,6 +537,7 @@ function renderData(data, focusOrder = null, preserveMoveRaw = true) {
   const previousMoveRaw = moveRaw.checked;
   state.data = data;
   state.items = data.segmentos;
+  renderRecoveryRanges();
   reviewWorkspace.classList.remove("hidden");
   actionsFooter.classList.remove("hidden");
   identifyButton.classList.remove("hidden");
@@ -552,7 +666,8 @@ function bindCard(card) {
 function collectPayload(requireComplete = true) {
   const segments = [...document.querySelectorAll(".track-card")].map(getCardData);
   for (const item of segments) {
-    if (item.duration < 1 || item.effective_start < 0 || item.effective_end > state.data.duracao_master + .25) {
+    if (item.effective_end < item.effective_start + Math.min(1, originalSegmentDuration(item))
+      || item.effective_start < 0 || item.effective_end > state.data.duracao_master + .25) {
       const error = new Error(`Corte inválido na faixa ${item.ordem}.`);
       error.faixa = item.ordem;
       throw error;
@@ -564,7 +679,7 @@ function collectPayload(requireComplete = true) {
     }
   }
   const selected = segments.filter(item => item.incluir).sort((a,b) => a.ordem-b.ordem);
-  if (!selected.length) throw new Error("Mantenha pelo menos uma faixa no ensaio.");
+  if (requireComplete && !selected.length) throw new Error("Mantenha pelo menos uma faixa no ensaio.");
   for (let i = 1; i < selected.length; i++) {
     if (selected[i].effective_start < selected[i-1].effective_end - .01) {
       throw new Error(`As faixas ${selected[i-1].ordem} e ${selected[i].ordem} ficaram sobrepostas.`);
@@ -573,6 +688,7 @@ function collectPayload(requireComplete = true) {
   return {
     segmentos: segments.map(({effective_start, effective_end, duration, original, ...rest}) => rest),
     mover_brutos: moveRaw.checked,
+    revisao: state.data.revisao,
   };
 }
 async function api(path, payload = null) {
@@ -584,16 +700,21 @@ async function api(path, payload = null) {
 }
 async function save() {
   clearMessages();
-  saveButton.disabled = finalizeButton.disabled = true;
+  setInterfaceBusy(true);
   try {
-    const payload = collectPayload();
+    const payload = collectPayload(false);
     const result = await api("/api/salvar", payload);
     state.data.musicas = result.musicas || state.data.musicas;
-    showSuccess(result.mensagem || "Alterações salvas.");
+    state.data.revisao = result.revisao;
+    if (JSON.stringify(state.data.lacunas) !== JSON.stringify(result.lacunas)) {
+      state.data.lacunas = result.lacunas;
+      renderRecoveryRanges();
+    }
+    showSuccess(result.mensagem || "Progresso salvo.");
   } catch (error) {
     displayError(error);
   } finally {
-    saveButton.disabled = finalizeButton.disabled = false;
+    setInterfaceBusy(false);
   }
 }
 async function finalize() {
@@ -602,9 +723,12 @@ async function finalize() {
   try { payload = collectPayload(); } catch (error) { showError(error.message); return; }
   const action = payload.mover_brutos ? "gerar o vídeo e mover os brutos após a validação" : "gerar o vídeo mantendo os brutos";
   if (!window.confirm(`Confirma ${action}?`)) return;
-  saveButton.disabled = finalizeButton.disabled = true;
+  setInterfaceBusy(true);
   try {
-    await api("/api/finalizar", payload);
+    const result = await api("/api/finalizar", payload);
+    state.data.revisao = result.revisao;
+    state.data.lacunas = result.lacunas;
+    renderRecoveryRanges();
     state.processType = "finalizacao";
     progressPanel.classList.remove("hidden");
     progressTitle.textContent = "Finalizando…";
@@ -614,7 +738,7 @@ async function finalize() {
     pollStatus();
   } catch (error) {
     displayError(error);
-    saveButton.disabled = finalizeButton.disabled = false;
+    setInterfaceBusy(false);
   }
 }
 async function refreshOverview() {

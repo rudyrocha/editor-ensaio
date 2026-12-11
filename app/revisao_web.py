@@ -9,6 +9,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 from urllib.parse import unquote, urlparse
 from urllib.request import urlopen
 
@@ -57,10 +59,11 @@ class AppState:
         self.script_dir = script_dir
         self.cfg = cfg
         self.config_path = (config_path or (script_dir / "config.json")).resolve()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.process: subprocess.Popen[str] | None = None
         self.process_kind: str | None = None
         self.log_handle = None
+        self.recovery_preview_path: Path | None = None
         self.started_at: float | None = None
         self.last_return_code: int | None = None
         self.log_path = cfg.pasta_revisao / "finalizacao_web.log"
@@ -139,6 +142,28 @@ class AppState:
             }
         return result
 
+    def review_token(self) -> str:
+        manifest = ensaio.load_manifest(self.cfg.pasta_revisao / "manifesto.json")
+        identity = (manifest.get("data_codigo"), manifest.get("criado_em"))
+        digest = hashlib.sha256(json.dumps(identity).encode("utf-8"))
+        digest.update(self._review_path().read_bytes())
+        return digest.hexdigest()
+
+    @staticmethod
+    def uncovered_ranges(segments: list[ensaio.Segment], duration: float) -> list[dict]:
+        # Faixas desmarcadas continuam disponíveis pelos cartões da revisão.
+        ranges = []
+        duration = math.floor(round(duration * 1000, 8)) / 1000
+        cursor = 0.0
+        for item in sorted(segments, key=lambda segment: segment.inicio_corte):
+            start = min(item.inicio_corte, duration)
+            if start >= cursor + 1:
+                ranges.append({"inicio": cursor, "fim": start})
+            cursor = max(cursor, min(item.fim_corte, duration))
+        if duration >= cursor + 1:
+            ranges.append({"inicio": cursor, "fim": duration})
+        return ranges
+
     def load_payload(self) -> dict:
         manifest_path = self.cfg.pasta_revisao / "manifesto.json"
         manifest = ensaio.load_manifest(manifest_path)
@@ -194,6 +219,8 @@ class AppState:
             "data_codigo": manifest.get("data_codigo"),
             "data_exibicao": format_date(str(manifest.get("data_codigo", ""))),
             "duracao_master": float(manifest.get("duracao_master", 0.0)),
+            "revisao": self.review_token(),
+            "lacunas": self.uncovered_ranges(segments, float(manifest.get("duracao_master", 0.0))),
             "musicas": self.read_songs(),
             "qualidades": QUALIDADES,
             "segmentos": items,
@@ -201,7 +228,9 @@ class AppState:
             "arquivo_musicas": str(self.song_path),
         }
 
-    def save_review(self, payload: dict, require_complete: bool = True) -> dict:
+    def _edited_segments(
+        self, payload: dict, require_complete: bool
+    ) -> tuple[list[ensaio.Segment], list[str], float]:
         incoming = payload.get("segmentos")
         if not isinstance(incoming, list):
             raise ReviewError("Dados de segmentos ausentes ou inválidos.")
@@ -241,15 +270,12 @@ class AppState:
             )
             effective_start = original_start + delta_start
             effective_end = original_end - delta_end
-            if effective_start < 0 or effective_end > master_duration + 0.25:
+            if not (0 <= effective_start < effective_end <= master_duration + 0.25):
                 raise ReviewError(
                     f"Os cortes da faixa {order} ficaram fora da gravação mestre."
                 )
-            if effective_end - effective_start < 1.0:
+            if effective_end < effective_start + min(1.0, original_end - original_start):
                 raise ReviewError(f"A faixa {order} ficou com menos de 1 segundo.")
-            if require_complete and include and not title:
-                raise ReviewError(f"Informe o nome da faixa {order}.")
-
             segment.incluir = include
             segment.titulo = title
             segment.qualidade = quality
@@ -266,22 +292,36 @@ class AppState:
                 additions.append(title)
 
         selected = sorted((item for item in existing if item.incluir), key=lambda item: item.ordem)
-        if not selected:
-            raise ReviewError("Mantenha pelo menos uma faixa no ensaio.")
+        if require_complete:
+            if not selected:
+                raise ReviewError("Mantenha pelo menos uma faixa no ensaio.")
+            for item in selected:
+                if not item.titulo:
+                    raise ReviewError(f"Informe o nome da faixa {item.ordem}.")
         try:
             ensaio.validate_selected_segments(selected, master_duration)
         except ensaio.EnsaioError as exc:
             raise ReviewError(str(exc)) from exc
 
-        review_path = self.cfg.pasta_revisao / "segmentos.csv"
+        return existing, additions, master_duration
+
+    def save_review(self, payload: dict, require_complete: bool = False) -> dict:
+        existing, additions, duration = self._edited_segments(payload, require_complete)
+        review_path = self._review_path()
         backup_dir = self.cfg.pasta_revisao / "historico_interface"
         backup_dir.mkdir(parents=True, exist_ok=True)
         if review_path.exists():
-            stamp = time.strftime("%Y%m%d_%H%M%S")
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             (backup_dir / f"segmentos_{stamp}.csv").write_bytes(review_path.read_bytes())
         ensaio.write_review_csv(review_path, sorted(existing, key=lambda item: item.ordem))
         songs = self.add_songs(additions)
-        return {"ok": True, "mensagem": "Alterações salvas.", "musicas": songs}
+        return {
+            "ok": True,
+            "mensagem": "Progresso salvo.",
+            "musicas": songs,
+            "revisao": self.review_token(),
+            "lacunas": self.uncovered_ranges(existing, duration),
+        }
 
     def _review_path(self) -> Path:
         return self.cfg.pasta_revisao / "segmentos.csv"
@@ -311,7 +351,8 @@ class AppState:
         date_code = str(manifest.get("data_codigo", "")).strip()
         if not date_code:
             raise ReviewError("A data do ensaio não está disponível no manifesto.")
-        return ensaio.source_master_for_date(self.cfg, date_code)
+        raw_files = [Path(path) for path in manifest.get("arquivos_brutos", [])]
+        return ensaio.source_master_for_date(self.cfg, date_code, raw_files=raw_files or None)
 
     def _write_structure(self, segments: list[ensaio.Segment], label: str) -> dict:
         ordered = sorted(segments, key=lambda item: (item.inicio_corte, item.fim_corte))
@@ -333,19 +374,88 @@ class AppState:
         ensaio.write_review_csv(self._review_path(), ordered)
         return self.load_payload()
 
+    def _recovery_interval(
+        self, payload: dict, segments: list[ensaio.Segment], duration: float
+    ) -> tuple[float, float]:
+        try:
+            start = round(float(payload["inicio"]), 3)
+            end = round(float(payload["fim"]), 3)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ReviewError("Informe um início e um fim válidos.") from exc
+        if not 0 <= start < end <= duration or end < start + 1:
+            raise ReviewError("Escolha um trecho de pelo menos 1 segundo dentro da gravação.")
+        if not any(
+            gap["inicio"] <= start and end <= gap["fim"]
+            for gap in self.uncovered_ranges(segments, duration)
+        ):
+            raise ReviewError("O trecho precisa ficar entre os cortes das faixas existentes.")
+        return start, end
+
+    def preview_recovery_interval(self, payload: dict) -> dict:
+        segments = ensaio.read_all_review_rows(self._review_path())
+        manifest = ensaio.load_manifest(self.cfg.pasta_revisao / "manifesto.json")
+        start, end = self._recovery_interval(payload, segments, float(manifest.get("duracao_master", 0.0)))
+        master = self._master_audio()
+        folder = self.cfg.pasta_revisao / "previas_recuperacao"
+        folder.mkdir(exist_ok=True)
+        path = folder / f"{uuid4().hex}.mp3"
+        try:
+            ensaio.run_command([
+                self.cfg.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", ensaio.format_seconds(start), "-t", ensaio.format_seconds(end - start),
+                "-i", str(master), "-vn", "-c:a", "libmp3lame", "-b:a",
+                self.cfg.preview_bitrate, str(path),
+            ])
+            if not path.is_file() or not path.stat().st_size:
+                raise ReviewError("Não foi possível gerar a prévia do trecho.")
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        self.recovery_preview_path = path
+        for old in folder.glob("*.mp3"):
+            if old != path:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass  # O navegador pode ainda estar com a prévia anterior aberta.
+        return {"audio_url": f"/audio-recuperacao/{path.name}", "inicio": start, "fim": end}
+
+    def recover_segment(self, payload: dict) -> dict:
+        segments, additions, duration = self._edited_segments(payload, require_complete=False)
+        start, end = self._recovery_interval(payload, segments, duration)
+        segment = ensaio.Segment(
+            ordem=0,
+            inicio_bruto=start,
+            fim_bruto=end,
+            inicio_corte=start,
+            fim_corte=end,
+            duracao=end - start,
+            incluir=True,
+            titulo="",
+            classificacao="recuperado_manual",
+        )
+        data = self._write_structure([*segments, segment], "recuperar")
+        data["musicas"] = self.add_songs(additions)
+        return {
+            "ok": True,
+            "mensagem": "Trecho incluído na edição. Você pode identificar a música agora ou depois.",
+            "foco_ordem": segment.ordem,
+            "dados": data,
+        }
+
     @staticmethod
     def _append_observation(current: str, message: str) -> str:
         current = (current or "").strip()
         return f"{current} | {message}" if current else message
 
     def split_segment(self, payload: dict) -> dict:
-        self.save_review(payload, require_complete=False)
+        edited, additions, _ = self._edited_segments(payload, require_complete=False)
         try:
             order = int(payload.get("ordem"))
             split_at = float(payload.get("ponto_master"))
         except (TypeError, ValueError) as exc:
             raise ReviewError("Ponto de divisão inválido.") from exc
-        segments = sorted(ensaio.read_all_review_rows(self._review_path()), key=lambda item: item.ordem)
+        segments = sorted(edited, key=lambda item: item.ordem)
         target_index = next((i for i, item in enumerate(segments) if item.ordem == order), None)
         if target_index is None:
             raise ReviewError(f"Faixa {order} não encontrada.")
@@ -391,6 +501,7 @@ class AppState:
         )
         segments[target_index:target_index + 1] = [first, second]
         data = self._write_structure(segments, "dividir")
+        data["musicas"] = self.add_songs(additions)
         return {
             "ok": True,
             "mensagem": "Faixa dividida. A primeira parte manteve os dados; identifique a segunda parte.",
@@ -399,12 +510,12 @@ class AppState:
         }
 
     def merge_segments(self, payload: dict) -> dict:
-        self.save_review(payload, require_complete=False)
+        edited, additions, _ = self._edited_segments(payload, require_complete=False)
         try:
             order = int(payload.get("ordem"))
         except (TypeError, ValueError) as exc:
             raise ReviewError("Faixa para união inválida.") from exc
-        segments = sorted(ensaio.read_all_review_rows(self._review_path()), key=lambda item: item.ordem)
+        segments = sorted(edited, key=lambda item: item.ordem)
         target_index = next((i for i, item in enumerate(segments) if item.ordem == order), None)
         if target_index is None:
             raise ReviewError(f"Faixa {order} não encontrada.")
@@ -459,6 +570,7 @@ class AppState:
         )
         segments[target_index:target_index + 2] = [merged]
         data = self._write_structure(segments, "unir")
+        data["musicas"] = self.add_songs(additions)
         message = "Faixas unidas."
         if not title and first.titulo and second.titulo and first_key != second_key:
             message += " Como os títulos eram diferentes, o título da faixa unida foi deixado em branco para confirmação."
@@ -529,6 +641,7 @@ class AppState:
                 stdout=self.log_handle,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8:backslashreplace", "PYTHONUNBUFFERED": "1"},
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 startupinfo=ensaio._hidden_startupinfo(),
                 text=True,
@@ -560,11 +673,15 @@ class AppState:
         if self.process and self.process.poll() is None:
             raise ReviewError("Aguarde a operação atual terminar.")
         if isinstance(payload.get("segmentos"), list):
-            self.save_review(payload, require_complete=False)
-        segments = ensaio.read_all_review_rows(self._review_path())
+            segments, additions, _ = self._edited_segments(payload, require_complete=False)
+        else:
+            segments = ensaio.read_all_review_rows(self._review_path())
+            additions = []
         master = self._master_audio()
         stats = ensaio.identify_segments_from_references(self.cfg, master, segments, apply_titles=True)
+        self._backup_structure("identificar")
         ensaio.write_review_csv(self._review_path(), sorted(segments, key=lambda item: item.ordem))
+        self.add_songs(additions)
         return {
             "ok": True,
             "mensagem": (
@@ -758,7 +875,7 @@ class AppState:
                 writer.writerow(row)
 
     def start_finalize(self, payload: dict) -> dict:
-        result = self.save_review(payload)
+        result = self.save_review(payload, require_complete=True)
         move_raw = bool(payload.get("mover_brutos", True))
         command = [
             sys.executable, str(self.script_dir / "ensaio.py"), "finalizar",
@@ -901,6 +1018,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
 
+    def send_recovery_preview(self, route: str, head_only: bool = False) -> None:
+        path = self.state.recovery_preview_path
+        if path is None or route != f"/audio-recuperacao/{path.name}":
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self.send_file(path, "audio/mpeg", head_only=head_only)
+
     def do_HEAD(self) -> None:
         parsed = urlparse(self.path)
         route = parsed.path
@@ -917,6 +1041,9 @@ class Handler(BaseHTTPRequestHandler):
             suffix = self.state.cfg.logo.suffix.lower()
             content_type = {".png": "image/png", ".webp": "image/webp", ".gif": "image/gif"}.get(suffix, "image/jpeg")
             self.send_file(self.state.cfg.logo, content_type, False, True)
+            return
+        if route.startswith("/audio-recuperacao/"):
+            self.send_recovery_preview(route, head_only=self.command == "HEAD")
             return
         if route.startswith("/audio/"):
             filename = Path(unquote(route[len("/audio/"):])).name
@@ -952,12 +1079,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/dados":
             try:
-                self.send_json(self.state.load_payload())
+                with self.state.lock:
+                    data = self.state.load_payload()
+                self.send_json(data)
             except Exception as exc:
                 self.send_json({"erro": str(exc)}, 500)
             return
         if route == "/api/status":
             self.send_json(self.state.status())
+            return
+        if route.startswith("/audio-recuperacao/"):
+            self.send_recovery_preview(route, head_only=self.command == "HEAD")
             return
         if route.startswith("/audio/"):
             filename = Path(unquote(route[len("/audio/"):])).name
@@ -985,38 +1117,35 @@ class Handler(BaseHTTPRequestHandler):
         return value
 
     def do_POST(self) -> None:
-        parsed = urlparse(self.path)
+        route = urlparse(self.path).path
         try:
             payload = self.read_json()
-            if parsed.path == "/api/analisar":
-                self.send_json(self.state.start_analysis(payload))
+            actions = {
+                "/api/analisar": self.state.start_analysis,
+                "/api/identificar": self.state.reidentify,
+                "/api/salvar": self.state.save_review,
+                "/api/finalizar": self.state.start_finalize,
+                "/api/dividir": self.state.split_segment,
+                "/api/unir": self.state.merge_segments,
+                "/api/recuperar/previa": self.state.preview_recovery_interval,
+                "/api/recuperar": self.state.recover_segment,
+            }
+            if route not in actions and route != "/api/encerrar":
+                self.send_error(HTTPStatus.NOT_FOUND)
                 return
-            if parsed.path == "/api/identificar":
-                self.send_json(self.state.reidentify(payload))
-                return
-            if parsed.path == "/api/salvar":
-                self.send_json(self.state.save_review(payload))
-                return
-            if parsed.path == "/api/finalizar":
-                self.send_json(self.state.start_finalize(payload))
-                return
-            if parsed.path == "/api/dividir":
-                self.send_json(self.state.split_segment(payload))
-                return
-            if parsed.path == "/api/unir":
-                self.send_json(self.state.merge_segments(payload))
-                return
-            if parsed.path == "/api/encerrar":
-                # Não abandonar uma análise ou finalização ainda em execução.
-                with self.state.lock:
-                    current = self.state.process
-                    active = current is not None and current.poll() is None
-                if active:
-                    raise ReviewError("Há um processamento em andamento. Aguarde sua conclusão para encerrar.")
-                self.send_json({"ok": True})
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
-                return
-            self.send_error(HTTPStatus.NOT_FOUND)
+            with self.state.lock:
+                current = self.state.process
+                if current is not None and current.poll() is None:
+                    raise ReviewError("Há um processamento em andamento. Aguarde sua conclusão.")
+                if route == "/api/encerrar":
+                    result = {"ok": True}
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+                else:
+                    revision = payload.get("revisao")
+                    if revision is not None and revision != self.state.review_token():
+                        raise ReviewError("A revisão mudou. Recarregue o Editor antes de continuar.")
+                    result = actions[route](payload)
+            self.send_json(result)
         except ReviewError as exc:
             self.send_json({"erro": str(exc)}, 400)
         except ensaio.EnsaioError as exc:

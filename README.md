@@ -1,4 +1,4 @@
-# Editor de Ensaios — versão 3.3.1
+# Editor de Ensaios — versão 3.4.0
 
 Editor local de áudio de ensaios com reconhecimento de músicas, segmentação/revisão humana, referências e publicação manual no YouTube.
 
@@ -8,11 +8,17 @@ Editor local de áudio de ensaios com reconhecimento de músicas, segmentação/
 
 1. **Code → Download ZIP**; extraia em pasta temporária fora de `_sistema`.
 2. Clique no botão **Encerrar** dentro do Editor; fechar apenas a aba não encerra o servidor.
-3. Execute `atualizar_editor_v3_3_1.bat` a partir da raiz extraída. Ele verifica se ainda existe algum processo do Editor e bloqueia a atualização nesse caso.
-4. Abra o Editor pelo atalho e verifique a versão **3.3.1**.
+3. Execute `atualizar_editor_v3_4_0.bat` a partir da raiz extraída. Ele verifica se ainda existe algum processo do Editor e bloqueia a atualização nesse caso.
+4. Abra o Editor pelo atalho e verifique a versão **3.4.0**.
 5. Faça um ensaio de homologação antes de excluir os backups de código.
 
-O atualizador preserva o ambiente virtual, os WAV originais, banco de referências, revisões, dados e intermediários existentes. As melhorias não dependem de repetir análise ou reconhecimento já feitos.
+O atualizador preserva o ambiente virtual, os WAV originais, banco de referências, revisões, dados e intermediários existentes. Para voltar à versão anterior, encerre o Editor e restaure na pasta `_sistema/app` os cinco arquivos da pasta de backup indicada pelo atualizador.
+
+## Revisão na versão 3.4.0
+
+- **Salvar progresso** guarda os cortes, a seleção e os nomes já preenchidos. Para gerar o vídeo, preencha o título de cada faixa incluída.
+- **Recuperar trechos da gravação** lista os intervalos fora das faixas. Ouça o intervalo, marque ou digite o início e o fim desejados e clique em **Incluir na edição**. Funciona também em revisões existentes, se o áudio mestre ou os WAVs originais ainda estiverem disponíveis.
+- O log da interface é gravado em UTF-8 e exibe acentos e outros alfabetos.
 
 ## Estrutura
 
