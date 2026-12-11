@@ -1,4 +1,4 @@
-# Editor de Ensaios — versão 3.4.0
+# Editor de Ensaios — versão 3.4.1
 
 Editor local de áudio de ensaios com reconhecimento de músicas, segmentação/revisão humana, referências e publicação manual no YouTube.
 
@@ -7,12 +7,16 @@ Editor local de áudio de ensaios com reconhecimento de músicas, segmentação/
 ## Atualização do aplicativo existente
 
 1. **Code → Download ZIP**; extraia em pasta temporária fora de `_sistema`.
-2. Clique no botão **Encerrar** dentro do Editor; fechar apenas a aba não encerra o servidor.
-3. Execute `atualizar_editor_v3_4_0.bat` a partir da raiz extraída. Ele verifica se ainda existe algum processo do Editor e bloqueia a atualização nesse caso.
-4. Abra o Editor pelo atalho e verifique a versão **3.4.0**.
+2. Salve seu progresso no Editor.
+3. Execute `atualizar_editor_v3_4_1.bat` a partir da raiz extraída. Após a confirmação, ele solicita o encerramento do Editor local, inclusive quando a aba de uma versão antiga já foi fechada. Se houver análise ou exportação em andamento, aguarde a conclusão e execute o atualizador novamente.
+4. Abra o Editor pelo atalho e verifique a versão **3.4.1**.
 5. Faça um ensaio de homologação antes de excluir os backups de código.
 
 O atualizador preserva o ambiente virtual, os WAV originais, banco de referências, revisões, dados e intermediários existentes. Para voltar à versão anterior, encerre o Editor e restaure na pasta `_sistema/app` os cinco arquivos da pasta de backup indicada pelo atualizador.
+
+## Encerramento na versão 3.4.1
+
+Ao fechar a última aba, o servidor local encerra em alguns segundos. Se uma análise ou exportação estiver em execução, o Editor conclui a operação antes de encerrar. Recarregar a página ou manter outra aba aberta preserva a sessão.
 
 ## Revisão na versão 3.4.0
 

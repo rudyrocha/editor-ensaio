@@ -137,20 +137,7 @@ function setPhysicalPosition(audio, seconds) {
       resolve();
     };
     audio.addEventListener("loadedmetadata", onLoaded, { once: true });
-    audio.recoveryGap.addEventListener("change", selectRecoveryGap);
-recoveryListen.addEventListener("click", listenToRecoveryGap);
-recoveryInclude.addEventListener("click", includeRecoveryRange);
-recoveryAudio.addEventListener("play", () => pauseOtherAudios(recoveryAudio));
-recoveryAudio.addEventListener("timeupdate", () => {
-  if (recoveryPreview) recoveryPosition.textContent = `Na gravação ${formatRecoveryTime(recoveryTime())}`;
-});
-recoveryMarkStart.addEventListener("click", () => {
-  if (recoveryPreview) recoveryStart.value = formatRecoveryTime(recoveryTime());
-});
-recoveryMarkEnd.addEventListener("click", () => {
-  if (recoveryPreview) recoveryEnd.value = formatRecoveryTime(recoveryTime());
-});
-load();
+    audio.load();
   });
 }
 function playTimelineRange(audio, data, startSeconds, stopSeconds = null) {
@@ -867,6 +854,8 @@ async function closeInterface() {
   if (!window.confirm("Encerrar a interface local? Alterações não salvas serão perdidas.")) return;
   try {
     await api("/api/encerrar", {});
+    clearInterval(tabHeartbeat);
+    tabId = null;
     document.body.innerHTML = '<main style="max-width:720px;margin:80px auto;font-family:Segoe UI,Arial;padding:24px"><h1>Interface encerrada</h1><p>Você já pode fechar esta aba.</p></main>';
   } catch (error) { showError(error.message); }
 }
@@ -874,4 +863,51 @@ closeButton.addEventListener("click", closeInterface);
 closeTopButton.addEventListener("click", closeInterface);
 saveButton.addEventListener("click", save);
 finalizeButton.addEventListener("click", finalize);
+recoveryGap.addEventListener("change", selectRecoveryGap);
+recoveryListen.addEventListener("click", listenToRecoveryGap);
+recoveryInclude.addEventListener("click", includeRecoveryRange);
+recoveryAudio.addEventListener("play", () => pauseOtherAudios(recoveryAudio));
+recoveryAudio.addEventListener("timeupdate", () => {
+  if (recoveryPreview) recoveryPosition.textContent = `Na gravação ${formatRecoveryTime(recoveryTime())}`;
+});
+recoveryMarkStart.addEventListener("click", () => {
+  if (recoveryPreview) recoveryStart.value = formatRecoveryTime(recoveryTime());
+});
+recoveryMarkEnd.addEventListener("click", () => {
+  if (recoveryPreview) recoveryEnd.value = formatRecoveryTime(recoveryTime());
+});
+let tabId;
+let tabHeartbeat;
+function registerTab() {
+  if (!tabId) return;
+  const payload = {id: tabId, aberta: true};
+  fetch("/api/aba", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+    keepalive: true,
+  }).catch(() => {});
+}
+function startTabHeartbeat() {
+  tabId = crypto.randomUUID();
+  registerTab();
+  clearInterval(tabHeartbeat);
+  tabHeartbeat = setInterval(registerTab, 15000);
+}
+window.addEventListener("pageshow", event => {
+  if (event.persisted) startTabHeartbeat();
+});
+window.addEventListener("pagehide", () => {
+  clearInterval(tabHeartbeat);
+  if (!tabId) return;
+  const body = new Blob([JSON.stringify({id: tabId, aberta: false})], {type: "application/json"});
+  tabId = null;
+  if (!navigator.sendBeacon("/api/aba", body)) {
+    fetch("/api/aba", {method: "POST", body, keepalive: true}).catch(() => {});
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") registerTab();
+});
+startTabHeartbeat();
 load();

@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 from urllib.parse import unquote, urlparse
 from urllib.request import urlopen
 
@@ -1120,6 +1120,18 @@ class Handler(BaseHTTPRequestHandler):
         route = urlparse(self.path).path
         try:
             payload = self.read_json()
+            if route == "/api/aba":
+                self.server.update_tab(payload)
+                self.send_json({"ok": True})
+                return
+            if route == "/api/encerrar":
+                if not self.server.prepare_shutdown():
+                    raise ReviewError("Há um processamento em andamento. Aguarde sua conclusão.")
+                try:
+                    self.send_json({"ok": True})
+                finally:
+                    self.server.schedule_shutdown()
+                return
             actions = {
                 "/api/analisar": self.state.start_analysis,
                 "/api/identificar": self.state.reidentify,
@@ -1130,21 +1142,19 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/recuperar/previa": self.state.preview_recovery_interval,
                 "/api/recuperar": self.state.recover_segment,
             }
-            if route not in actions and route != "/api/encerrar":
+            if route not in actions:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             with self.state.lock:
+                if self.server.closing:
+                    raise ReviewError("O Editor está encerrando.")
                 current = self.state.process
                 if current is not None and current.poll() is None:
                     raise ReviewError("Há um processamento em andamento. Aguarde sua conclusão.")
-                if route == "/api/encerrar":
-                    result = {"ok": True}
-                    threading.Thread(target=self.server.shutdown, daemon=True).start()
-                else:
-                    revision = payload.get("revisao")
-                    if revision is not None and revision != self.state.review_token():
-                        raise ReviewError("A revisão mudou. Recarregue o Editor antes de continuar.")
-                    result = actions[route](payload)
+                revision = payload.get("revisao")
+                if revision is not None and revision != self.state.review_token():
+                    raise ReviewError("A revisão mudou. Recarregue o Editor antes de continuar.")
+                result = actions[route](payload)
             self.send_json(result)
         except ReviewError as exc:
             self.send_json({"erro": str(exc)}, 400)
@@ -1157,10 +1167,73 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    tab_startup_grace = 120
+    tab_close_grace = 4
+    tab_heartbeat_timeout = 180
 
     def __init__(self, address, handler, state: AppState):
         super().__init__(address, handler)
         self.state = state
+        self.closing = False
+        self.tabs_lock = threading.Lock()
+        self.tabs: dict[UUID, float] = {}
+        self.closed_tabs: dict[UUID, float] = {}
+        self.idle_deadline = time.monotonic() + self.tab_startup_grace
+
+    def update_tab(self, payload: dict) -> None:
+        try:
+            tab_id = UUID(str(payload.get("id")))
+        except ValueError as exc:
+            raise ReviewError("Identificador de aba inválido.") from exc
+        opened = payload.get("aberta")
+        if not isinstance(opened, bool):
+            raise ReviewError("Estado da aba inválido.")
+        with self.tabs_lock:
+            if self.closing:
+                return
+            now = time.monotonic()
+            if opened:
+                if tab_id not in self.closed_tabs:
+                    self.tabs[tab_id] = now + self.tab_heartbeat_timeout
+            elif tab_id not in self.closed_tabs:
+                # Ignora um sinal de presença enviado antes do fechamento e recebido depois.
+                self.closed_tabs[tab_id] = now + self.tab_heartbeat_timeout
+                self.tabs.pop(tab_id, None)
+                if not self.tabs:
+                    self.idle_deadline = now + self.tab_close_grace
+
+    def prepare_shutdown(self, *, only_without_tabs: bool = False) -> bool:
+        # As operações da revisão e a checagem do subprocesso usam a mesma trava.
+        if not self.state.lock.acquire(blocking=False):
+            return False
+        try:
+            current = self.state.process
+            if current is not None and current.poll() is None:
+                return False
+            with self.tabs_lock:
+                if self.closing:
+                    return False
+                if only_without_tabs and (self.tabs or time.monotonic() < self.idle_deadline):
+                    return False
+                self.closing = True
+            # Registra o resultado e o aprendizado mesmo se a última aba já fechou.
+            self.state.status()
+            return True
+        finally:
+            self.state.lock.release()
+
+    def schedule_shutdown(self) -> None:
+        threading.Thread(target=self.shutdown, daemon=True).start()
+
+    def service_actions(self) -> None:
+        with self.tabs_lock:
+            now = time.monotonic()
+            self.tabs = {tab_id: expiry for tab_id, expiry in self.tabs.items() if expiry > now}
+            self.closed_tabs = {tab_id: expiry for tab_id, expiry in self.closed_tabs.items() if expiry > now}
+            if self.closing or self.tabs or now < self.idle_deadline:
+                return
+        if self.prepare_shutdown(only_without_tabs=True):
+            self.schedule_shutdown()
 
 
 def existing_editor_url(port: int) -> str | None:
@@ -1210,7 +1283,7 @@ def main() -> int:
         url = f"http://127.0.0.1:{port}/"
         print("\nINTERFACE DE REVISÃO")
         print(url)
-        print("Mantenha esta janela aberta enquanto usar a página.")
+        print("O servidor local encerra após fechar a última aba do Editor.")
         print("Use Ctrl+C para encerrar manualmente.\n")
         if not args.nao_abrir:
             threading.Timer(0.7, lambda: webbrowser.open(url)).start()
